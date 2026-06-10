@@ -14,6 +14,7 @@ import {
   findWrapperForSession,
   findWrapperForSessionInProcesses,
   getWrapperSessionMarker,
+  serializeRuntimeOwner,
 } from './wrapper-manager.js';
 import { randomPort } from './ports.js';
 import {
@@ -246,17 +247,19 @@ async function observationMatchesLease(
   const observation = await discoverSessionWrappers(sandbox, agentSessionId, {
     inspectContainers: options.inspectContainers,
   });
-  if (observation.status !== 'present' || observation.observed.length !== 1) return false;
-  const wrapper = observation.observed[0];
-  if (!wrapper) return false;
+  if (observation.status !== 'present') return false;
+  const wrappers = observation.observed.filter(observed => observed.processKind !== 'runtime');
+  const wrapper = wrappers[0];
+  if (wrappers.length !== 1 || !wrapper) return false;
   if (options.expectedContainerId !== undefined) {
     if (wrapper.representation !== 'container' || wrapper.id !== options.expectedContainerId) {
       return false;
     }
   }
-  return (
-    wrapper.instanceId === leasedInstance.instanceId &&
-    wrapper.instanceGeneration === leasedInstance.instanceGeneration
+  return observation.observed.every(
+    observed =>
+      observed.instanceId === leasedInstance.instanceId &&
+      observed.instanceGeneration === leasedInstance.instanceGeneration
   );
 }
 
@@ -577,16 +580,27 @@ export class WrapperClient {
     // When running inside a dev container, the wrapper sees the *inner*
     // workspace path (set by `devcontainer up`'s remoteWorkspaceFolder).
     const innerWorkspacePath = devcontainer?.innerWorkspaceFolder ?? workspacePath;
+    const runtimeLease = leasedInstance
+      ? {
+          instance: leasedInstance,
+          owner: serializeRuntimeOwner(
+            agentSessionId,
+            leasedInstance.instanceId,
+            leasedInstance.instanceGeneration
+          ),
+        }
+      : undefined;
     const wrapperEnv: Record<string, string | undefined> = {
       WRAPPER_PORT: String(this.port),
       WORKSPACE_PATH: innerWorkspacePath,
       WRAPPER_LOG_PATH: wrapperLogPath,
       KILO_SESSION_RETRY_LIMIT: '5',
       KILO_CLOUD_AGENT: '1',
-      ...(leasedInstance
+      ...(runtimeLease
         ? {
-            WRAPPER_INSTANCE_ID: leasedInstance.instanceId,
-            WRAPPER_INSTANCE_GENERATION: String(leasedInstance.instanceGeneration),
+            WRAPPER_INSTANCE_ID: runtimeLease.instance.instanceId,
+            WRAPPER_INSTANCE_GENERATION: String(runtimeLease.instance.instanceGeneration),
+            KILO_RUNTIME_OWNER: runtimeLease.owner,
           }
         : {}),
     };
@@ -597,10 +611,11 @@ export class WrapperClient {
       `KILO_SESSION_RETRY_LIMIT=5`,
       `KILO_CLOUD_AGENT=1`,
       // Environment markers let pre-lease wrapper bundles launch during a rolling deploy.
-      ...(leasedInstance
+      ...(runtimeLease
         ? [
-            `WRAPPER_INSTANCE_ID=${shellQuote(leasedInstance.instanceId)}`,
-            `WRAPPER_INSTANCE_GENERATION=${leasedInstance.instanceGeneration}`,
+            `WRAPPER_INSTANCE_ID=${shellQuote(runtimeLease.instance.instanceId)}`,
+            `WRAPPER_INSTANCE_GENERATION=${runtimeLease.instance.instanceGeneration}`,
+            `KILO_RUNTIME_OWNER=${shellQuote(runtimeLease.owner)}`,
           ]
         : []),
       ...dockerEnvParts,

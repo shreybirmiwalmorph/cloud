@@ -451,6 +451,7 @@ export async function recordPendingFlushFailure(
       | 'PENDING_QUEUE_FULL'
       | 'MODEL_MISSING'
       | 'UNKNOWN';
+    scheduleTerminalizationRepair?: () => Promise<void>;
   }
 ): Promise<PendingFlushFailureResult> {
   if (options.code === undefined || options.code === 'UNKNOWN') {
@@ -480,6 +481,9 @@ export async function recordPendingFlushFailure(
     lastFlushFailureCode: flushFailureCode,
     deliveryDisposition: exhausted ? 'terminalization-pending' : undefined,
   };
+  if (exhausted) {
+    await options.scheduleTerminalizationRepair?.();
+  }
   const entries = (await listPendingMessageEntries(storage)).filter(
     candidate => candidate.message.messageId === message.messageId
   );

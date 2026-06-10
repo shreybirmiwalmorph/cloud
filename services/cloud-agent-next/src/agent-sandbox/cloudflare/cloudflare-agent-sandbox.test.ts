@@ -438,68 +438,16 @@ describe('CloudflareAgentSandbox', () => {
     });
   });
 
-  it('does not require Docker discovery for standard sandboxes', async () => {
-    const exec = vi.fn().mockRejectedValue(new Error('docker unavailable'));
+  it('inspects owned runtimes without requiring Docker for standard sandboxes', async () => {
+    const exec = vi.fn().mockResolvedValue({ exitCode: 0, stdout: '' });
     const sandbox = new CloudflareAgentSandbox({} as Env, metadata(), {
       resolveSandbox: () =>
         ({ listProcesses: vi.fn().mockResolvedValue([]), exec }) as unknown as SandboxInstance,
     });
 
     await expect(sandbox.discoverSessionWrappers()).resolves.toEqual({ status: 'absent' });
-    expect(exec).not.toHaveBeenCalled();
-  });
-
-  it('requires container discovery for a DIND sandbox even before resolved devcontainer metadata exists', async () => {
-    const unresolvedDindMetadata = {
-      ...metadata(),
-      workspace: { sandboxId: 'dind-unresolved' },
-    } satisfies SessionMetadata;
-    const sandbox = new CloudflareAgentSandbox({} as Env, unresolvedDindMetadata, {
-      resolveSandbox: () =>
-        ({
-          listProcesses: vi.fn().mockResolvedValue([]),
-          exec: vi.fn().mockRejectedValue(new Error('docker inspection unavailable')),
-        }) as unknown as SandboxInstance,
-    });
-
-    await expect(sandbox.discoverSessionWrappers()).resolves.toMatchObject({
-      status: 'inspection-failed',
-      error: expect.stringContaining('docker inspection unavailable'),
-    });
-  });
-
-  it('stops remaining session wrappers before confirming an instance target is absent', async () => {
-    const stopObservedWrappers = vi.fn().mockResolvedValue(undefined);
-    const listProcesses = vi
-      .fn()
-      .mockResolvedValueOnce([
-        {
-          id: 'wrapper-legacy',
-          command: 'WRAPPER_PORT=5001 kilocode-wrapper --agent-session agent_cloudflare',
-          status: 'running',
-        },
-      ])
-      .mockResolvedValueOnce([]);
-    const sandbox = new CloudflareAgentSandbox({} as Env, metadata(), {
-      resolveSandbox: () => ({ listProcesses }) as unknown as SandboxInstance,
-      stopObservedWrappers,
-      stopObservationDelaysMs: [0],
-      sleep: vi.fn().mockResolvedValue(undefined),
-    });
-
-    await expect(
-      sandbox.stopWrappers({
-        target: {
-          kind: 'instance',
-          instance: { instanceId: 'instance_gone', instanceGeneration: 1 },
-        },
-        attemptId: 'attempt_residual',
-        reason: 'session-delete',
-      })
-    ).resolves.toEqual({ status: 'absent' });
-    expect(stopObservedWrappers).toHaveBeenCalledWith(expect.anything(), 'agent_cloudflare', [
-      { representation: 'process', id: 'wrapper-legacy', port: 5001 },
-    ]);
+    expect(exec).toHaveBeenCalledOnce();
+    expect(exec).toHaveBeenCalledWith(expect.stringContaining('/proc/[0-9]*/environ'), undefined);
   });
 
   it('force stops a targeted wrapper that remains after graceful termination and confirms absence', async () => {
@@ -522,7 +470,20 @@ describe('CloudflareAgentSandbox', () => {
         },
       ])
       .mockResolvedValueOnce([]);
-    const exec = vi.fn().mockResolvedValue({ exitCode: 0, stdout: '' });
+    let runtimeInspectionCount = 0;
+    const exec = vi.fn().mockImplementation((command: string) => {
+      if (command.includes('/proc/[0-9]*/environ')) {
+        runtimeInspectionCount += 1;
+        return Promise.resolve({
+          exitCode: 0,
+          stdout:
+            runtimeInspectionCount === 1
+              ? '812\tagent_cloudflare:instance_1:2\t1\tinstance_1\t2\t/tmp/kilocode-wrapper-agent_cloudflare-1.log\t.kilo serve\n'
+              : '',
+        });
+      }
+      return Promise.resolve({ exitCode: 0, stdout: '' });
+    });
     const sandbox = new CloudflareAgentSandbox({} as Env, metadata(), {
       resolveSandbox: () => ({ listProcesses, exec }) as unknown as SandboxInstance,
       sleep: vi.fn().mockResolvedValue(undefined),
@@ -539,6 +500,44 @@ describe('CloudflareAgentSandbox', () => {
     expect(exec).toHaveBeenCalledWith(expect.stringContaining('pkill -f --'));
     expect(exec).toHaveBeenCalledWith(expect.stringContaining('pkill -9 -f --'));
     expect(exec).toHaveBeenCalledWith(expect.stringContaining('--agent-session agent_cloudflare'));
+  });
+
+  it('does not confirm absence while an owned runtime survives wrapper cleanup', async () => {
+    const ownedRuntimeOutput =
+      '812\tagent_cloudflare:instance_1:2\t1\tinstance_1\t2\t/tmp/kilocode-wrapper-agent_cloudflare-1.log\t.kilo serve --hostname 127.0.0.1\n';
+    const listProcesses = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          id: 'wrapper-target',
+          command:
+            'WRAPPER_PORT=5000 kilocode-wrapper --agent-session agent_cloudflare --wrapper-instance-id instance_1 --wrapper-instance-generation 2',
+          status: 'running',
+        },
+      ])
+      .mockResolvedValue([]);
+    const exec = vi.fn().mockImplementation((command: string) => {
+      if (command.startsWith('sh -c')) {
+        return Promise.resolve({ exitCode: 0, stdout: ownedRuntimeOutput });
+      }
+      return Promise.resolve({ exitCode: 0, stdout: '' });
+    });
+    const sandbox = new CloudflareAgentSandbox({} as Env, metadata(), {
+      resolveSandbox: () => ({ listProcesses, exec }) as unknown as SandboxInstance,
+      sleep: vi.fn().mockResolvedValue(undefined),
+      stopObservationDelaysMs: [0],
+    });
+
+    await expect(
+      sandbox.stopWrappers({
+        target: { kind: 'instance', instance: { instanceId: 'instance_1', instanceGeneration: 2 } },
+        attemptId: 'attempt_runtime_survives',
+        reason: 'readiness-failed',
+      })
+    ).resolves.toMatchObject({
+      status: 'still-present',
+      observed: [expect.objectContaining({ id: '812', processKind: 'runtime' })],
+    });
   });
 
   it('returns still-present when targeted forceful cleanup remains observable', async () => {

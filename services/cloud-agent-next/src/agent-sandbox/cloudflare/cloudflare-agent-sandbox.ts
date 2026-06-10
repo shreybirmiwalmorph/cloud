@@ -294,9 +294,11 @@ export class CloudflareAgentSandbox implements AgentSandbox {
     const final = await this.observeTarget(request.target);
     if (final.status === 'inspection-failed') return final;
     if (final.status === 'present') return { status: 'still-present', observed: final.observed };
-    const stoppedInstanceIds = initial.observed.flatMap(observed =>
-      observed.instanceId ? [observed.instanceId] : []
-    );
+    const stoppedInstanceIds = [
+      ...new Set(
+        initial.observed.flatMap(observed => (observed.instanceId ? [observed.instanceId] : []))
+      ),
+    ];
     return stoppedInstanceIds.length > 0 ? { status: 'absent', stoppedInstanceIds } : final;
   }
 

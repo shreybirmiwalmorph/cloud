@@ -47,8 +47,13 @@ RUN GLAB_VERSION="1.93.0" \
 	&& dpkg -i /tmp/glab.deb \
 	&& rm /tmp/glab.deb
 
-# Install pnpm and kilocode 
-RUN npm install -g pnpm @kilocode/cli@${KILOCODE_CLI_VERSION}
+# Install pnpm and Kilo. Keep the wrapper at normal priority while Kilo and
+# its descendants inherit nice 10.
+RUN npm install -g pnpm @kilocode/cli@${KILOCODE_CLI_VERSION} && \
+    kilo_path="$(command -v kilo)" && \
+    mv "$kilo_path" "${kilo_path}-real" && \
+    printf '#!/bin/sh\nexec nice -n 10 "%s" "$@"\n' "${kilo_path}-real" > "$kilo_path" && \
+    chmod +x "$kilo_path"
 
 # Copy to install pre-built kilo binary (built via ./cloud-agent-build.sh)
 #COPY kilo /usr/local/bin/kilo

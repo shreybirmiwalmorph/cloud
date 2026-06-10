@@ -54,8 +54,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends locales && \
 ENV LC_ALL=en_US.UTF-8
 ENV LANG=en_US.UTF-8
 
-# Install dependencies globally (accessible to all users)
-RUN npm install -g pnpm @kilocode/cli@${KILOCODE_CLI_VERSION}
+# Install dependencies globally (accessible to all users). Keep the wrapper at
+# normal priority while Kilo and its descendants inherit nice 10.
+RUN npm install -g pnpm @kilocode/cli@${KILOCODE_CLI_VERSION} && \
+    kilo_path="$(command -v kilo)" && \
+    mv "$kilo_path" "${kilo_path}-real" && \
+    printf '#!/bin/sh\nexec nice -n 10 "%s" "$@"\n' "${kilo_path}-real" > "$kilo_path" && \
+    chmod +x "$kilo_path"
 
 # === Build wrapper bundle inside container ===
 # This ensures the wrapper is built with the same Bun version that will run it,

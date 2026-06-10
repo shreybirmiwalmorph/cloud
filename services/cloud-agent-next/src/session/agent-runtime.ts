@@ -175,9 +175,12 @@ export function createAgentRuntime(dependencies: AgentRuntimeDependencies): Agen
       }
       const matchingObserved =
         observation.status === 'present' &&
-        observation.observed.length === 1 &&
-        observation.observed[0].instanceId === current.instance.instanceId &&
-        observation.observed[0].instanceGeneration === current.instance.instanceGeneration;
+        observation.observed.filter(observed => observed.processKind !== 'runtime').length === 1 &&
+        observation.observed.every(
+          observed =>
+            observed.instanceId === current.instance.instanceId &&
+            observed.instanceGeneration === current.instance.instanceGeneration
+        );
       if (matchingObserved) {
         if (current.keepWarmUntil !== undefined) {
           const startupDeadlineAt = Date.now() + WRAPPER_STARTUP_TIMEOUT_MS;

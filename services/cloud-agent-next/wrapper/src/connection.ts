@@ -14,6 +14,7 @@ import type { IngestEvent, WrapperCommand } from '../../src/shared/protocol.js';
 import { trimPayload } from '../../src/shared/trim-payload.js';
 import { logToFile } from './utils.js';
 import type { KiloEvent, WrapperKiloClient } from './kilo-api.js';
+import { createRunningBashEventCoalescer } from './running-bash-event-coalescer.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -409,7 +410,7 @@ export function createConnectionManager(
    * Send an event to the ingest WebSocket.
    * Buffers events if disconnected.
    */
-  function sendToIngest(event: IngestEvent): void {
+  function sendToIngestImmediately(event: IngestEvent): void {
     if (ingestWs && ingestWs.readyState === WebSocket.OPEN) {
       ingestWs.send(JSON.stringify(event));
     } else {
@@ -420,6 +421,12 @@ export function createConnectionManager(
         bufferOverflowed = true;
       }
     }
+  }
+
+  const runningBashEventCoalescer = createRunningBashEventCoalescer(sendToIngestImmediately);
+
+  function sendToIngest(event: IngestEvent): void {
+    runningBashEventCoalescer.forward(event);
   }
 
   /**
@@ -1133,6 +1140,7 @@ export function createConnectionManager(
   return {
     open: async () => {
       logToFile('opening connections');
+      runningBashEventCoalescer.reopen();
 
       // Open ingest WS first
       await openIngestWs();
@@ -1182,6 +1190,7 @@ export function createConnectionManager(
       logToFile('closing connections');
       generation++;
       cancelReconnect();
+      runningBashEventCoalescer.close();
       clearBuffer();
 
       // Stop event subscription — abort the HTTP stream so the for-await

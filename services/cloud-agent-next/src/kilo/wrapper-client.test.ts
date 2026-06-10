@@ -1053,6 +1053,13 @@ describe('WrapperClient', () => {
       const command = (session.startProcess as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
       expect(command).toContain("WRAPPER_INSTANCE_ID='instance_test'");
       expect(command).toContain('WRAPPER_INSTANCE_GENERATION=6');
+      expect(command).toContain("KILO_RUNTIME_OWNER='test-session:instance_test:6'");
+      const options = (session.startProcess as ReturnType<typeof vi.fn>).mock.calls[0][1] as {
+        env?: Record<string, string>;
+      };
+      expect(options.env).toEqual(
+        expect.objectContaining({ KILO_RUNTIME_OWNER: 'test-session:instance_test:6' })
+      );
       expect(command).not.toContain('--wrapper-instance-id');
       expect(command).not.toContain('--wrapper-instance-generation');
     });
@@ -1501,7 +1508,7 @@ describe('WrapperClient', () => {
       expect(session.startProcess).not.toHaveBeenCalled();
     });
 
-    it('reuses an env-tagged legacy wrapper whose health does not report its lease', async () => {
+    it('reuses an env-tagged legacy wrapper with a matching owned runtime', async () => {
       const session = createMockSession(createSuccessResponse(healthResponseData));
       const sandbox = createMockSandbox({ port: 5555, healthy: true });
       (sandbox.listProcesses as ReturnType<typeof vi.fn>).mockResolvedValue([
@@ -1512,6 +1519,11 @@ describe('WrapperClient', () => {
           status: 'running',
         },
       ]);
+      (sandbox.exec as ReturnType<typeof vi.fn>).mockResolvedValue({
+        exitCode: 0,
+        stdout:
+          '812\ttest-session:instance_current:2\t1\tinstance_current\t2\t/tmp/kilocode-wrapper-test-session-1.log\t.kilo serve --hostname 127.0.0.1\n',
+      });
 
       await expect(
         WrapperClient.ensureWrapper(sandbox, session, {

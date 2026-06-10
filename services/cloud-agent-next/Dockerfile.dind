@@ -55,7 +55,11 @@ RUN GLAB_VERSION="1.93.0" \
 # Tools used by the outer sandbox. Kilo itself is still installed globally for
 # the existing wrapper path; the platform package bundle under /opt/kilo-agent
 # is intended for mounting or copying into inner dev containers.
-RUN npm install -g bun pnpm @devcontainers/cli @kilocode/cli@${KILOCODE_CLI_VERSION}
+RUN npm install -g bun pnpm @devcontainers/cli @kilocode/cli@${KILOCODE_CLI_VERSION} \
+    && kilo_path="$(command -v kilo)" \
+    && mv "$kilo_path" "${kilo_path}-real" \
+    && printf '#!/bin/sh\nexec nice -n 10 "%s" "$@"\n' "${kilo_path}-real" > "$kilo_path" \
+    && chmod +x "$kilo_path"
 
 RUN mkdir -p /opt/kilo-agent/bin \
     /opt/kilo-agent/cli-linux-x64 \
@@ -90,8 +94,8 @@ else
 fi
 
 case "$arch:$libc" in
-  x86_64:glibc) exec "$root/cli-linux-x64/bin/kilo" "$@" ;;
-  x86_64:musl) exec "$root/cli-linux-x64-musl/bin/kilo" "$@" ;;
+  x86_64:glibc) exec nice -n 10 "$root/cli-linux-x64/bin/kilo" "$@" ;;
+  x86_64:musl) exec nice -n 10 "$root/cli-linux-x64-musl/bin/kilo" "$@" ;;
   *) echo "Unsupported devcontainer platform: $arch/$libc" >&2; exit 1 ;;
 esac
 EOF

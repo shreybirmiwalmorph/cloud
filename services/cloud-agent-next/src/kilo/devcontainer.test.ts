@@ -90,6 +90,18 @@ describe('sandbox image versions', () => {
     expect(wranglerConfig.split(imageVar)).toHaveLength(7);
     expect(DEFAULT_SLASH_COMMANDS_SOURCE).toBe(`kilo@${KILO_CLI_VERSION}`);
   });
+
+  it('runs image-installed Kilo through a nice 10 shim without lowering wrapper priority', () => {
+    for (const dockerfileName of ['Dockerfile', 'Dockerfile.dev', 'Dockerfile.dind']) {
+      const dockerfile = readFileSync(
+        fileURLToPath(new URL(`../../${dockerfileName}`, import.meta.url).href),
+        'utf8'
+      );
+      expect(dockerfile).toContain('exec nice -n 10');
+      expect(dockerfile).not.toContain('nice -n 10 bun');
+      expect(dockerfile).not.toContain('nice -n 10 kilocode-wrapper');
+    }
+  });
 });
 
 describe('detectDevContainer', () => {
@@ -243,7 +255,12 @@ describe('bringUpDevContainer', () => {
     expect(commands.some(cmd => cmd.includes('@kilocode/cli@7.2.52'))).toBe(true);
     expect(commands.some(cmd => cmd.includes('set -euo pipefail'))).toBe(true);
     expect(commands.some(cmd => cmd.includes('/usr/local/bin/bun'))).toBe(true);
-    expect(commands.some(cmd => cmd.includes('/usr/local/bin/kilo'))).toBe(true);
+    expect(bootstrapCall?.[0]).toContain('chmod +x "$kilo_path"');
+    expect(bootstrapCall?.[0]).toContain('kilo_path="$(command -v kilo)"');
+    expect(bootstrapCall?.[0]).toContain('rm -f "${kilo_path}-real"');
+    expect(bootstrapCall?.[0]).toContain('mv "$kilo_path" "${kilo_path}-real"');
+    expect(bootstrapCall?.[0]).toContain('exec nice -n 10 "%s-real" "$@"');
+    expect(bootstrapCall?.[0]).not.toContain('ln -sf "$(command -v kilo)"');
     expect(bootstrapCall?.[1]).toEqual({
       env: { DOCKER_HOST: 'unix:///var/run/docker.sock' },
       timeout: 10 * 60 * 1000,

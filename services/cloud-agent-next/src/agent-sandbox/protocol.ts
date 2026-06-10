@@ -16,6 +16,8 @@ export type WrapperInstanceLease = {
 export type ObservedWrapper = {
   representation: 'process' | 'container';
   id: string;
+  containerId?: string;
+  processKind?: 'wrapper' | 'runtime';
   port?: number;
   instanceId?: string;
   instanceGeneration?: number;

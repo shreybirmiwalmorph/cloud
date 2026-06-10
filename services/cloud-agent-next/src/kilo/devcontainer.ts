@@ -280,7 +280,11 @@ async function bootstrapDevContainerRuntimeTools(
     `curl -fsSL https://bun.sh/install | bash -s "bun-v${DEVCONTAINER_RUNTIME_BUN_VERSION}"`,
     'ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun',
     `npm install -g ${shellQuote(`@kilocode/cli@${opts.kiloCliVersion}`)}`,
-    'ln -sf "$(command -v kilo)" /usr/local/bin/kilo',
+    'kilo_path="$(command -v kilo)"',
+    'rm -f "${kilo_path}-real"',
+    'mv "$kilo_path" "${kilo_path}-real"',
+    `printf ${shellQuote('#!/bin/sh\nexec nice -n 10 "%s-real" "$@"\n')} "$kilo_path" > "$kilo_path"`,
+    'chmod +x "$kilo_path"',
   ].join(' && ');
   const command = buildDevContainerRuntimeExecCommand(opts, installCommand, 'bash -lc');
   const result = await session.exec(command, {

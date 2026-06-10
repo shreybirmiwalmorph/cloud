@@ -546,6 +546,13 @@ describe('AgentRuntime', () => {
             instanceId: 'instance_warm',
             instanceGeneration: 1,
           },
+          {
+            representation: 'process',
+            id: 'kilo-warm',
+            processKind: 'runtime',
+            instanceId: 'instance_warm',
+            instanceGeneration: 1,
+          },
         ],
       }),
     } as unknown as AgentSandbox;

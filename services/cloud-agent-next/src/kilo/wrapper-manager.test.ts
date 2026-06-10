@@ -265,7 +265,7 @@ describe('discoverSessionWrappers', () => {
           status: 'running',
         },
       ]),
-      exec: vi.fn(),
+      exec: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '' }),
     };
 
     await expect(
@@ -284,6 +284,86 @@ describe('discoverSessionWrappers', () => {
     });
   });
 
+  it('discovers an explicitly owned orphan runtime after its wrapper exits', async () => {
+    const sandbox = {
+      listProcesses: vi.fn().mockResolvedValue([]),
+      exec: vi.fn().mockResolvedValue({
+        exitCode: 0,
+        stdout:
+          '811\tagent_xyz:instance_orphan:9\t1\tinstance_orphan\t9\t/tmp/kilocode-wrapper-agent_xyz-1.log\tkilocode-wrapper --agent-session agent_xyz\n' +
+          '812\tagent_xyz:instance_orphan:9\t1\tinstance_orphan\t9\t/tmp/kilocode-wrapper-agent_xyz-1.log\t.kilo serve --hostname 127.0.0.1\n',
+      }),
+    };
+
+    await expect(
+      discoverSessionWrappers(sandbox as never, 'agent_xyz', { inspectContainers: false })
+    ).resolves.toEqual({
+      status: 'present',
+      observed: [
+        {
+          representation: 'process',
+          id: '812',
+          processKind: 'runtime',
+          instanceId: 'instance_orphan',
+          instanceGeneration: 9,
+        },
+      ],
+    });
+  });
+
+  it('discovers and safely signals a pre-owner-marker orphan runtime', async () => {
+    const sandbox = {
+      listProcesses: vi.fn().mockResolvedValue([]),
+      exec: vi.fn().mockResolvedValue({
+        exitCode: 0,
+        stdout:
+          '812\t\t1\tinstance_legacy\t4\t/tmp/kilocode-wrapper-agent_xyz-123.log\t.kilo serve\n' +
+          '813\t\t1\tinstance_other\t7\t/tmp/kilocode-wrapper-agent_other-123.log\t.kilo serve\n',
+      }),
+    };
+
+    const discovery = await discoverSessionWrappers(sandbox as never, 'agent_xyz', {
+      inspectContainers: false,
+    });
+
+    expect(discovery).toEqual({
+      status: 'present',
+      observed: [
+        {
+          representation: 'process',
+          id: '812',
+          processKind: 'runtime',
+          instanceId: 'instance_legacy',
+          instanceGeneration: 4,
+        },
+      ],
+    });
+    if (discovery.status !== 'present') expect.fail('Expected inherited runtime discovery');
+
+    await stopObservedWrappers(sandbox as never, 'agent_xyz', discovery.observed);
+
+    const signalCommand = sandbox.exec.mock.calls.find(([command]) =>
+      String(command).includes('kill -TERM')
+    )?.[0] as string;
+    expect(signalCommand).toContain('/proc/$pid/environ');
+    expect(signalCommand).toContain('KILO_CLOUD_AGENT');
+    expect(signalCommand).toContain('WRAPPER_INSTANCE_ID');
+    expect(signalCommand).toContain('WRAPPER_INSTANCE_GENERATION');
+    expect(signalCommand).toContain('/tmp/kilocode-wrapper-agent_xyz-');
+    expect(signalCommand).toContain('kill -TERM "$pid"');
+  });
+
+  it('fails inspection rather than reporting absence when owned-runtime inspection fails', async () => {
+    const sandbox = {
+      listProcesses: vi.fn().mockResolvedValue([]),
+      exec: vi.fn().mockResolvedValue({ exitCode: 1, stderr: 'proc unavailable' }),
+    };
+
+    await expect(
+      discoverSessionWrappers(sandbox as never, 'agent_xyz', { inspectContainers: false })
+    ).resolves.toEqual({ status: 'inspection-failed', error: 'proc unavailable' });
+  });
+
   it('observes backward-compatible environment physical instance markers', async () => {
     const sandbox = {
       listProcesses: vi.fn().mockResolvedValue([
@@ -294,7 +374,7 @@ describe('discoverSessionWrappers', () => {
           status: 'running',
         },
       ]),
-      exec: vi.fn(),
+      exec: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '' }),
     };
 
     await expect(
@@ -308,6 +388,43 @@ describe('discoverSessionWrappers', () => {
           port: 5010,
           instanceId: 'instance_compat',
           instanceGeneration: 5,
+        },
+      ],
+    });
+  });
+
+  it('discovers an owned runtime inside a persistent devcontainer without another session runtime', async () => {
+    const sandbox = {
+      listProcesses: vi.fn().mockResolvedValue([]),
+      exec: vi.fn().mockImplementation((command: string) => {
+        if (command.startsWith('sh -c')) return Promise.resolve({ exitCode: 0, stdout: '' });
+        if (command.includes('docker ps')) {
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: 'cont-id\t0.0.0.0:5050->5050/tcp\tkilo.agentSession=agent_xyz\n',
+          });
+        }
+        if (command.includes('ps -eo')) return Promise.resolve({ exitCode: 0, stdout: '' });
+        return Promise.resolve({
+          exitCode: 0,
+          stdout:
+            '51\tagent_xyz:instance_target:3\t1\tinstance_target\t3\t/tmp/kilocode-wrapper-agent_xyz-1.log\t.kilo serve\n52\tagent_other:instance_other:7\t1\tinstance_other\t7\t/tmp/kilocode-wrapper-agent_other-1.log\t.kilo serve\n',
+        });
+      }),
+    };
+
+    await expect(
+      discoverSessionWrappers(sandbox as never, 'agent_xyz', { dockerEnv: {} })
+    ).resolves.toEqual({
+      status: 'present',
+      observed: [
+        {
+          representation: 'container',
+          id: '51',
+          containerId: 'cont-id',
+          processKind: 'runtime',
+          instanceId: 'instance_target',
+          instanceGeneration: 3,
         },
       ],
     });
@@ -327,16 +444,20 @@ describe('discoverSessionWrappers', () => {
     });
   });
 
-  it('does not require Docker inspection for a standard-sandbox lifecycle query', async () => {
+  it('inspects owned runtimes without requiring Docker for a standard sandbox', async () => {
     const sandbox = {
       listProcesses: vi.fn().mockResolvedValue([]),
-      exec: vi.fn().mockRejectedValue(new Error('docker unavailable')),
+      exec: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '' }),
     };
 
     await expect(
       discoverSessionWrappers(sandbox as never, 'agent_xyz', { inspectContainers: false })
     ).resolves.toEqual({ status: 'absent' });
-    expect(sandbox.exec).not.toHaveBeenCalled();
+    expect(sandbox.exec).toHaveBeenCalledOnce();
+    expect(sandbox.exec).toHaveBeenCalledWith(
+      expect.stringContaining('/proc/[0-9]*/environ'),
+      undefined
+    );
   });
 
   it('observes a direct physical wrapper even when it has no HTTP port yet', async () => {
@@ -349,7 +470,7 @@ describe('discoverSessionWrappers', () => {
           status: 'starting',
         },
       ]),
-      exec: vi.fn(),
+      exec: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '' }),
     };
 
     await expect(
@@ -382,6 +503,64 @@ describe('discoverSessionWrappers', () => {
 
     expect(sandbox.exec).toHaveBeenCalledWith(expect.stringContaining('--agent-session agent_xyz'));
     expect(sandbox.exec).not.toHaveBeenCalledWith(expect.stringContaining('WRAPPER_INSTANCE_ID'));
+  });
+
+  it('terminates exact owned runtime PIDs before the direct wrapper marker', async () => {
+    const sandbox = { exec: vi.fn().mockResolvedValue({ exitCode: 0 }) };
+
+    await stopObservedWrappers(sandbox as never, 'agent_xyz', [
+      {
+        representation: 'process',
+        id: '812',
+        processKind: 'runtime',
+        instanceId: 'instance_direct',
+        instanceGeneration: 4,
+      },
+      {
+        representation: 'process',
+        id: '811',
+        processKind: 'wrapper',
+        instanceId: 'instance_direct',
+        instanceGeneration: 4,
+      },
+    ]);
+
+    const runtimeSignalCommand = sandbox.exec.mock.calls[0]?.[0] as string;
+    expect(runtimeSignalCommand).toContain('/proc/$pid/environ');
+    expect(runtimeSignalCommand).toContain('agent_xyz:instance_direct:4');
+    expect(runtimeSignalCommand).toContain('kill -TERM "$pid"');
+    expect(runtimeSignalCommand).not.toContain('kill -TERM --');
+    expect(sandbox.exec).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining('--agent-session agent_xyz')
+    );
+  });
+
+  it('revalidates devcontainer runtime ownership before signaling its exact PID', async () => {
+    const sandbox = {
+      exec: vi
+        .fn()
+        .mockResolvedValueOnce({ exitCode: 0, stdout: '/run/user/1000/docker.sock' })
+        .mockResolvedValueOnce({ exitCode: 0, stdout: '' }),
+    };
+
+    await stopObservedWrappers(sandbox as never, 'agent_xyz', [
+      {
+        representation: 'container',
+        containerId: 'persistent-container',
+        id: '52',
+        processKind: 'runtime',
+        instanceId: 'instance_container',
+        instanceGeneration: 7,
+      },
+    ]);
+
+    const command = sandbox.exec.mock.calls[1]?.[0] as string;
+    expect(command).toContain('docker exec');
+    expect(command).toContain('/proc/$pid/environ');
+    expect(command).toContain('agent_xyz:instance_container:7');
+    expect(command).toContain('kill -TERM "$pid"');
+    expect(command).not.toContain('kill -TERM --');
   });
 
   it('force stops a leased devcontainer wrapper process without destroying its persistent container', async () => {

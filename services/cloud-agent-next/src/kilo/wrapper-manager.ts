@@ -29,6 +29,9 @@ const KILO_WRAPPER_INSTANCE_FLAG = '--wrapper-instance-id';
 const KILO_WRAPPER_INSTANCE_GENERATION_FLAG = '--wrapper-instance-generation';
 const KILO_WRAPPER_INSTANCE_ENV = 'WRAPPER_INSTANCE_ID=';
 const KILO_WRAPPER_INSTANCE_GENERATION_ENV = 'WRAPPER_INSTANCE_GENERATION=';
+const KILO_RUNTIME_OWNER_ENV = 'KILO_RUNTIME_OWNER';
+const KILO_CLOUD_AGENT_ENV = 'KILO_CLOUD_AGENT';
+const KILO_WRAPPER_LOG_PATH_ENV = 'WRAPPER_LOG_PATH';
 
 /**
  * Information about a running wrapper.
@@ -105,6 +108,111 @@ export function extractWrapperInstanceGenerationFromCommand(command: string): nu
   if (!value) return null;
   const generation = Number.parseInt(value, 10);
   return Number.isInteger(generation) && generation >= 0 ? generation : null;
+}
+
+export function serializeRuntimeOwner(
+  sessionId: string,
+  instanceId: string,
+  instanceGeneration: number
+): string {
+  if (sessionId.includes(':') || instanceId.includes(':')) {
+    throw new Error('Runtime owner identity cannot contain a colon');
+  }
+  if (!Number.isInteger(instanceGeneration) || instanceGeneration < 0) {
+    throw new Error('Runtime owner generation must be a non-negative integer');
+  }
+  return `${sessionId}:${instanceId}:${instanceGeneration}`;
+}
+
+function parseRuntimeOwner(
+  value: string
+): { sessionId: string; instanceId: string; instanceGeneration: number } | null {
+  const firstSeparator = value.indexOf(':');
+  const lastSeparator = value.lastIndexOf(':');
+  if (firstSeparator <= 0 || lastSeparator <= firstSeparator) return null;
+  const sessionId = value.slice(0, firstSeparator);
+  const instanceId = value.slice(firstSeparator + 1, lastSeparator);
+  const instanceGeneration = Number.parseInt(value.slice(lastSeparator + 1), 10);
+  if (!instanceId || !Number.isInteger(instanceGeneration) || instanceGeneration < 0) return null;
+  return { sessionId, instanceId, instanceGeneration };
+}
+
+function ownedRuntimeInspectionCommand(): string {
+  const parseEnvironment = [
+    'BEGIN { OFS="\\t" }',
+    `$1 == "${KILO_RUNTIME_OWNER_ENV}" { owner = substr($0, index($0, "=") + 1) }`,
+    `$1 == "${KILO_CLOUD_AGENT_ENV}" { cloudAgent = substr($0, index($0, "=") + 1) }`,
+    `$1 == "${KILO_WRAPPER_INSTANCE_ENV.slice(0, -1)}" { instanceId = substr($0, index($0, "=") + 1) }`,
+    `$1 == "${KILO_WRAPPER_INSTANCE_GENERATION_ENV.slice(0, -1)}" { generation = substr($0, index($0, "=") + 1) }`,
+    `$1 == "${KILO_WRAPPER_LOG_PATH_ENV}" { logPath = substr($0, index($0, "=") + 1) }`,
+    'END { if (owner != "" || cloudAgent == "1") print owner, cloudAgent, instanceId, generation, logPath }',
+  ].join(' ');
+  return `for e in /proc/[0-9]*/environ; do [ -r "$e" ] || continue; values=$(tr '\\000' '\\n' < "$e" | awk -F= ${shellQuote(parseEnvironment)}); [ -n "$values" ] || continue; pid=\${e#/proc/}; pid=\${pid%/environ}; printf '%s\\t%s\\t' "$pid" "$values"; tr '\\000' ' ' < "/proc/$pid/cmdline"; printf '\\n'; done`;
+}
+
+async function inspectOwnedRuntimes(
+  executor: DockerExecutor,
+  sessionId: string,
+  options?: { containerId?: string; dockerEnv?: Record<string, string> }
+): Promise<WrapperObservation> {
+  const script = ownedRuntimeInspectionCommand();
+  const command = options?.containerId
+    ? `docker exec ${shellQuote(options.containerId)} sh -c ${shellQuote(script)}`
+    : `sh -c ${shellQuote(script)}`;
+  let result: { exitCode: number; stdout?: string; stderr?: string };
+  try {
+    result = await executor.exec(
+      command,
+      options?.containerId ? { env: options.dockerEnv ?? {} } : undefined
+    );
+  } catch (error) {
+    return {
+      status: 'inspection-failed',
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (result.exitCode !== 0) {
+    return {
+      status: 'inspection-failed',
+      error: result.stderr?.trim() || `runtime inspection exited with code ${result.exitCode}`,
+    };
+  }
+  const observed: ObservedWrapper[] = [];
+  const legacyLogPrefix = `/tmp/kilocode-wrapper-${sessionId}-`;
+  for (const line of (result.stdout ?? '').split('\n')) {
+    const [pid, owner, cloudAgent, legacyInstanceId, legacyGeneration, logPath, command] =
+      line.split('\t');
+    if (!pid || command?.includes('kilocode-wrapper')) continue;
+    const explicitOwner = owner ? parseRuntimeOwner(owner) : null;
+    const legacyGenerationNumber = Number(legacyGeneration);
+    const legacyOwner =
+      !owner &&
+      cloudAgent === '1' &&
+      legacyInstanceId &&
+      legacyGeneration !== undefined &&
+      legacyGeneration !== '' &&
+      Number.isInteger(legacyGenerationNumber) &&
+      legacyGenerationNumber >= 0 &&
+      logPath?.startsWith(legacyLogPrefix) &&
+      logPath.endsWith('.log')
+        ? {
+            sessionId,
+            instanceId: legacyInstanceId,
+            instanceGeneration: legacyGenerationNumber,
+          }
+        : null;
+    const parsed = explicitOwner ?? legacyOwner;
+    if (!parsed || parsed.sessionId !== sessionId) continue;
+    observed.push({
+      representation: options?.containerId ? 'container' : 'process',
+      id: pid,
+      ...(options?.containerId ? { containerId: options.containerId } : {}),
+      processKind: 'runtime',
+      instanceId: parsed.instanceId,
+      instanceGeneration: parsed.instanceGeneration,
+    });
+  }
+  return observed.length === 0 ? { status: 'absent' } : { status: 'present', observed };
 }
 
 /**
@@ -334,6 +442,11 @@ export async function discoverSessionWrappers(
     });
   }
 
+  const directRuntimeInspection = await inspectOwnedRuntimes(sandbox, sessionId);
+  if (directRuntimeInspection.status === 'inspection-failed') return directRuntimeInspection;
+  if (directRuntimeInspection.status === 'present')
+    observed.push(...directRuntimeInspection.observed);
+
   if (options?.inspectContainers === false) {
     return observed.length === 0 ? { status: 'absent' } : { status: 'present', observed };
   }
@@ -406,6 +519,12 @@ export async function discoverSessionWrappers(
         ...(instanceGeneration !== undefined ? { instanceGeneration } : {}),
       });
     }
+    const runtimeInspection = await inspectOwnedRuntimes(sandbox, sessionId, {
+      containerId: container.containerId,
+      dockerEnv,
+    });
+    if (runtimeInspection.status === 'inspection-failed') return runtimeInspection;
+    if (runtimeInspection.status === 'present') observed.push(...runtimeInspection.observed);
   }
   return observed.length === 0 ? { status: 'absent' } : { status: 'present', observed };
 }
@@ -463,23 +582,81 @@ export function getWrapperSessionMarker(sessionId: string): string {
   return `${KILO_WRAPPER_SESSION_FLAG} ${sessionId}`;
 }
 
+function ownedRuntimeSignalScript(
+  runtime: ObservedWrapper,
+  sessionId: string,
+  signal: 'TERM' | 'KILL'
+): string {
+  if (!runtime.instanceId || runtime.instanceGeneration === undefined) {
+    throw new Error('Owned runtime is missing its physical instance identity');
+  }
+  const expectedOwner = serializeRuntimeOwner(
+    sessionId,
+    runtime.instanceId,
+    runtime.instanceGeneration
+  );
+  const legacyLogPrefix = `/tmp/kilocode-wrapper-${sessionId}-`;
+  return `pid=${shellQuote(runtime.id)}
+expected=${shellQuote(expectedOwner)}
+expected_instance=${shellQuote(runtime.instanceId)}
+expected_generation=${shellQuote(String(runtime.instanceGeneration))}
+expected_log_prefix=${shellQuote(legacyLogPrefix)}
+environ="/proc/$pid/environ"
+[ -r "$environ" ] || exit 0
+owner=$(tr '\\000' '\\n' < "$environ" | sed -n 's/^${KILO_RUNTIME_OWNER_ENV}=//p')
+if [ "$owner" != "$expected" ]; then
+  cloud_agent=$(tr '\\000' '\\n' < "$environ" | sed -n 's/^${KILO_CLOUD_AGENT_ENV}=//p')
+  instance_id=$(tr '\\000' '\\n' < "$environ" | sed -n 's/^${KILO_WRAPPER_INSTANCE_ENV}//p')
+  generation=$(tr '\\000' '\\n' < "$environ" | sed -n 's/^${KILO_WRAPPER_INSTANCE_GENERATION_ENV}//p')
+  log_path=$(tr '\\000' '\\n' < "$environ" | sed -n 's/^${KILO_WRAPPER_LOG_PATH_ENV}=//p')
+  [ "$cloud_agent" = "1" ] || exit 0
+  [ "$instance_id" = "$expected_instance" ] || exit 0
+  [ "$generation" = "$expected_generation" ] || exit 0
+  case "$log_path" in "$expected_log_prefix"*.log) ;; *) exit 0 ;; esac
+fi
+kill -${signal} "$pid"`;
+}
+
 export async function stopObservedWrappers(
   sandbox: SandboxInstance,
   sessionId: string,
   observed: ObservedWrapper[],
   options?: { force?: boolean; devcontainer?: { workspacePath: string; configPath?: string } }
 ): Promise<void> {
-  const dockerRows = observed.filter(wrapper => wrapper.representation === 'container');
-  const processRows = observed.filter(wrapper => wrapper.representation === 'process');
+  const directRuntimes = observed.filter(
+    wrapper => wrapper.representation === 'process' && wrapper.processKind === 'runtime'
+  );
+  const directWrappers = observed.filter(
+    wrapper => wrapper.representation === 'process' && wrapper.processKind !== 'runtime'
+  );
+  const containerRuntimes = observed.filter(
+    wrapper => wrapper.representation === 'container' && wrapper.processKind === 'runtime'
+  );
+  const containerWrappers = observed.filter(
+    wrapper => wrapper.representation === 'container' && wrapper.processKind !== 'runtime'
+  );
+  const signal = options?.force ? 'KILL' : 'TERM';
+  for (const runtime of directRuntimes) {
+    const script = ownedRuntimeSignalScript(runtime, sessionId, signal);
+    await sandbox.exec(`sh -c ${shellQuote(script)}`);
+  }
   const sessionMarker = getWrapperSessionMarker(sessionId);
-  if (processRows.length > 0) {
+  if (directWrappers.length > 0) {
     await sandbox.exec(
       `${options?.force ? 'pkill -9' : 'pkill'} -f -- ${shellQuote(sessionMarker)}`
     );
   }
-  if (dockerRows.length > 0) {
+  if (containerRuntimes.length > 0 || containerWrappers.length > 0) {
     const dockerEnv = dockerSocketEnv(await resolveDockerSocketPath(sandbox));
-    for (const wrapper of dockerRows) {
+    for (const runtime of containerRuntimes) {
+      const containerId = runtime.containerId;
+      if (!containerId) throw new Error('Owned container runtime is missing its container id');
+      const script = ownedRuntimeSignalScript(runtime, sessionId, signal);
+      await sandbox.exec(`docker exec ${shellQuote(containerId)} sh -c ${shellQuote(script)}`, {
+        env: dockerEnv,
+      });
+    }
+    for (const wrapper of containerWrappers) {
       const pkill = options?.force ? 'pkill -9' : 'pkill';
       await sandbox.exec(
         `docker exec ${shellQuote(wrapper.id)} sh -c ${shellQuote(
