@@ -1,6 +1,7 @@
 import { logger } from './logger.js';
 
 export type WorkspaceBackupOperation = 'restore' | 'create';
+export type WorkspaceBackupDisabledReason = 'invalid_worker_url';
 
 export type WorkspaceBackupFailureCategory =
   | 'workspace_cleanup_failed'
@@ -32,6 +33,15 @@ export type WorkspaceBackupLifecycleEvent =
       durationMs: number;
       failureCategory: WorkspaceBackupFailureCategory;
     };
+
+export function logWorkspaceBackupDisabled(reason: WorkspaceBackupDisabledReason): void {
+  try {
+    const eventName = 'workspace_backup.configuration.disabled';
+    logger.withTags({ logTag: eventName }).withFields({ reason }).warn(eventName);
+  } catch {
+    return;
+  }
+}
 
 export function logWorkspaceBackupLifecycle(event: WorkspaceBackupLifecycleEvent): void {
   try {

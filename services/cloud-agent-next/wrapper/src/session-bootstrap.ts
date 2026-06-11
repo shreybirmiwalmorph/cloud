@@ -592,7 +592,6 @@ export async function prepareWrapperBootstrapWorkspace(
       );
 
       await writeSessionAuthFile(request);
-      await writeCloudAgentRules(request);
       await writeRuntimeSkills(request);
 
       progress?.(

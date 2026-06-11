@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const mockLogWorkspaceBackupLifecycle = vi.hoisted(() => vi.fn());
+const { mockLogWorkspaceBackupDisabled, mockLogWorkspaceBackupLifecycle } = vi.hoisted(() => ({
+  mockLogWorkspaceBackupDisabled: vi.fn(),
+  mockLogWorkspaceBackupLifecycle: vi.fn(),
+}));
 
 vi.mock('../../workspace-backup-observability.js', () => ({
+  logWorkspaceBackupDisabled: mockLogWorkspaceBackupDisabled,
   logWorkspaceBackupLifecycle: mockLogWorkspaceBackupLifecycle,
 }));
 
@@ -258,6 +262,44 @@ describe('CloudflareAgentSandbox', () => {
       userId: 'user_cloudflare',
     });
     ensureBootstrapWrapper.mockRestore();
+  });
+
+  it('reports malformed worker URLs before degrading to a cold bootstrap', async () => {
+    const request = ensureRequest({ cacheEligible: true });
+    const bucket = { get: vi.fn(), put: vi.fn() };
+    const ensureSessionReady = vi.fn().mockResolvedValue({ kiloSessionId: 'kilo_cloudflare' });
+    vi.spyOn(WrapperClient, 'ensureBootstrapWrapper').mockResolvedValueOnce({
+      client: { ensureSessionReady } as unknown as WrapperClient,
+    });
+    const createBackup = vi.fn();
+    const sandbox = new CloudflareAgentSandbox(
+      { WORKER_URL: 'not a URL', BACKUP_BUCKET: bucket } as unknown as Env,
+      metadata(),
+      {
+        resolveSandbox: () =>
+          ({
+            exec: vi
+              .fn()
+              .mockResolvedValueOnce({ exitCode: 1, stdout: '', stderr: '' })
+              .mockResolvedValueOnce({
+                exitCode: 0,
+                stdout: '3145728000 10485760000\n',
+                stderr: '',
+              }),
+            createSession: vi.fn().mockResolvedValue({}),
+            createBackup,
+          }) as unknown as SandboxInstance,
+      }
+    );
+
+    await expect(sandbox.ensureWrapper(request)).resolves.toMatchObject({
+      status: 'session-ready',
+    });
+    expect(mockLogWorkspaceBackupDisabled).toHaveBeenCalledOnce();
+    expect(mockLogWorkspaceBackupDisabled).toHaveBeenCalledWith('invalid_worker_url');
+    expect(bucket.get).not.toHaveBeenCalled();
+    expect(createBackup).not.toHaveBeenCalled();
+    expect(bucket.put).not.toHaveBeenCalled();
   });
 
   it('bypasses cache lookup and publication when a declared plain runtime value is missing', async () => {

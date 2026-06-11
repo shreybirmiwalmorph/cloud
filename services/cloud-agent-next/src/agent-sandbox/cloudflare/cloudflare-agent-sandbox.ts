@@ -43,6 +43,7 @@ import { WRAPPER_VERSION } from '../../shared/wrapper-version.js';
 import { ExecutionError } from '../../execution/errors.js';
 import { readProfileBundle, type SessionProfileBundle } from '../../session-profile.js';
 import {
+  logWorkspaceBackupDisabled,
   logWorkspaceBackupLifecycle,
   type WorkspaceBackupFailureCategory,
 } from '../../workspace-backup-observability.js';
@@ -251,6 +252,7 @@ export class CloudflareAgentSandbox implements AgentSandbox {
         return { bucket, localBucket: true };
       }
     } catch {
+      logWorkspaceBackupDisabled('invalid_worker_url');
       return null;
     }
     if (

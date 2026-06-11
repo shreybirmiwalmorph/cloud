@@ -19,11 +19,25 @@ vi.mock('./logger.js', () => ({
   },
 }));
 
-import { logWorkspaceBackupLifecycle } from './workspace-backup-observability.js';
+import {
+  logWorkspaceBackupDisabled,
+  logWorkspaceBackupLifecycle,
+} from './workspace-backup-observability.js';
 
 describe('workspace backup observability', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('emits a bounded warning when backup configuration is disabled', () => {
+    logWorkspaceBackupDisabled('invalid_worker_url');
+
+    expect(mockWithTags).toHaveBeenCalledWith({
+      logTag: 'workspace_backup.configuration.disabled',
+    });
+    expect(mockWithFields).toHaveBeenCalledWith({ reason: 'invalid_worker_url' });
+    expect(mockWarn).toHaveBeenCalledWith('workspace_backup.configuration.disabled');
+    expect(mockInfo).not.toHaveBeenCalled();
   });
 
   it('emits a searchable structured start event', () => {
