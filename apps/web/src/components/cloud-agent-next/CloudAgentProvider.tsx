@@ -227,12 +227,20 @@ export function CloudAgentProvider({ children, organizationId }: CloudAgentProvi
         },
 
         respondToPermission: async payload => {
-          const trpc = organizationId
-            ? trpcClient.organizations.cloudAgentNext
-            : trpcClient.cloudAgentNext;
-          await trpc.answerPermission.mutate(
+          if (organizationId) {
+            await trpcClient.organizations.cloudAgentNext.answerPermission.mutate(
+              {
+                organizationId,
+                sessionId: payload.sessionId,
+                permissionId: payload.requestId,
+                response: payload.response,
+              },
+              { context: { skipBatch: true } }
+            );
+            return;
+          }
+          await trpcClient.cloudAgentNext.answerPermission.mutate(
             {
-              ...(organizationId ? { organizationId } : {}),
               sessionId: payload.sessionId,
               permissionId: payload.requestId,
               response: payload.response,
