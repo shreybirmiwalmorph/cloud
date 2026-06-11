@@ -30,6 +30,7 @@ import type {
 import {
   materializePromptAttachments,
   prepareWrapperBootstrapWorkspace,
+  workspaceBootstrapErrorCode,
 } from './session-bootstrap.js';
 
 // ---------------------------------------------------------------------------
@@ -594,7 +595,9 @@ async function main() {
       return {
         status: 'error',
         error: {
-          code: message.includes('Kilo server') ? 'KILO_SERVER_FAILED' : 'WORKSPACE_SETUP_FAILED',
+          code: message.includes('Kilo server')
+            ? 'KILO_SERVER_FAILED'
+            : workspaceBootstrapErrorCode(error),
           message,
           retryable: true,
         },

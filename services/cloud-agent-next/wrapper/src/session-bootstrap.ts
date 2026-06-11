@@ -46,6 +46,21 @@ export type WrapperBootstrapDeps = {
   restoreSession?: typeof restoreSession;
 };
 
+export class RestoredWorkspaceReconciliationError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'RestoredWorkspaceReconciliationError';
+  }
+}
+
+export function workspaceBootstrapErrorCode(
+  error: unknown
+): 'WORKSPACE_RECONCILIATION_FAILED' | 'WORKSPACE_SETUP_FAILED' {
+  return error instanceof RestoredWorkspaceReconciliationError
+    ? 'WORKSPACE_RECONCILIATION_FAILED'
+    : 'WORKSPACE_SETUP_FAILED';
+}
+
 function sanitizeGitOutput(output: string): string {
   return output.replace(/(oauth2|x-access-token|x-token-auth):([^@]+)@/gi, '$1:***@');
 }
@@ -220,17 +235,43 @@ async function prepareBranch(
   }
 }
 
+function repositoryUrls(request: WrapperSessionReadyRequest): {
+  canonical: string;
+  authenticated: string;
+} | null {
+  const repo = request.repo;
+  if (!repo) return null;
+  const canonical = repo.kind === 'github' ? `https://github.com/${repo.repo}.git` : repo.url;
+  const platform = repo.kind === 'git' ? repo.platform : 'github';
+  return {
+    canonical,
+    authenticated: authenticatedUrl(canonical, repo.token, platform),
+  };
+}
+
+async function setOriginUrl(
+  request: WrapperSessionReadyRequest,
+  runGit: GitRunner,
+  url: string
+): Promise<void> {
+  const result = await runGit(['remote', 'set-url', 'origin', url], {
+    cwd: request.workspace.workspacePath,
+    timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+  });
+  if (result.exitCode !== 0) {
+    throw new Error('Failed to update git remote URL');
+  }
+}
+
 async function refreshGitRemoteToken(
   request: WrapperSessionReadyRequest,
   runGit: GitRunner
 ): Promise<void> {
   const repo = request.repo;
-  if (!repo?.refreshRemote || !repo.token) return;
+  const urls = repositoryUrls(request);
+  if (!repo?.refreshRemote || !repo.token || !urls) return;
 
-  const gitUrl = repo.kind === 'github' ? `https://github.com/${repo.repo}.git` : repo.url;
-  const platform = repo.kind === 'git' ? repo.platform : 'github';
-  const nextUrl = authenticatedUrl(gitUrl, repo.token, platform);
-  const result = await runGit(['remote', 'set-url', 'origin', nextUrl], {
+  const result = await runGit(['remote', 'set-url', 'origin', urls.authenticated], {
     cwd: request.workspace.workspacePath,
     timeoutMs: GIT_COMMAND_TIMEOUT_MS,
   });
@@ -367,6 +408,50 @@ async function restoreOrBootstrapKiloSession(
   await bootstrapEmptyKiloSession(request, restore);
 }
 
+async function reconcileRestoredWorkspace(
+  request: WrapperSessionReadyRequest,
+  runGit: GitRunner
+): Promise<void> {
+  const { workspacePath, branchName, upstreamBranch, strictBranch } = request.workspace;
+  if (strictBranch && isSyntheticReviewRef(branchName)) {
+    await fetchSyntheticReviewRef(runGit, workspacePath, branchName);
+    return;
+  }
+
+  let sourceBranch: string;
+  if (upstreamBranch) {
+    sourceBranch = upstreamBranch;
+  } else if (strictBranch) {
+    sourceBranch = branchName;
+  } else {
+    const defaultBranchResult = await runGit(['ls-remote', '--symref', 'origin', 'HEAD'], {
+      cwd: workspacePath,
+      timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+    });
+    const defaultBranchMatch = defaultBranchResult.stdout.match(/^ref: refs\/heads\/(.+)\s+HEAD$/m);
+    if (defaultBranchResult.exitCode !== 0 || !defaultBranchMatch?.[1]) {
+      throw new Error('Failed to resolve authoritative remote default branch');
+    }
+    sourceBranch = defaultBranchMatch[1];
+  }
+
+  const fetchResult = await runGit(['fetch', 'origin', sourceBranch], {
+    cwd: workspacePath,
+    timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+  });
+  if (fetchResult.exitCode !== 0) {
+    throw new Error('Failed to fetch authoritative remote state');
+  }
+
+  const checkoutResult = await runGit(['checkout', '-B', branchName, 'FETCH_HEAD'], {
+    cwd: workspacePath,
+    timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+  });
+  if (checkoutResult.exitCode !== 0) {
+    throw new Error(`Failed to create session branch ${branchName} from origin/${sourceBranch}`);
+  }
+}
+
 async function runSetupCommands(
   request: WrapperSessionReadyRequest,
   run: ProcessRunner,
@@ -456,7 +541,9 @@ export async function prepareWrapperBootstrapWorkspace(
   Object.assign(process.env, request.materialized.env);
 
   const workspaceWasWarm = await exists(path.join(request.workspace.workspacePath, '.git'));
-  const workspaceNeedsBootstrap = !workspaceWasWarm || !request.workspace.preferSnapshot;
+  const restoredFromBackup = request.workspace.restoredFromBackup === true;
+  const workspaceNeedsBootstrap =
+    restoredFromBackup || !workspaceWasWarm || !request.workspace.preferSnapshot;
   logToFile(
     `bootstrap workspace plan kiloSessionId=${request.kiloSessionId} preferSnapshot=${request.workspace.preferSnapshot} workspaceWasWarm=${workspaceWasWarm} workspaceNeedsBootstrap=${workspaceNeedsBootstrap} workspacePath=${request.workspace.workspacePath} sessionHome=${request.workspace.sessionHome} home=${process.env.HOME ?? '(unset)'} homeMatchesSessionHome=${process.env.HOME === request.workspace.sessionHome} repoKind=${request.repo?.kind ?? '(none)'} setupCommandCount=${request.materialized.setupCommands?.length ?? 0} runtimeSkillCount=${request.materialized.runtimeSkills?.length ?? 0}`
   );
@@ -488,12 +575,24 @@ export async function prepareWrapperBootstrapWorkspace(
       logToFile(
         `bootstrap branch preparation starting kiloSessionId=${request.kiloSessionId} branchName=${request.workspace.branchName} strictBranch=${request.workspace.strictBranch ?? false}`
       );
-      await prepareBranch(request, runGit);
+      if (restoredFromBackup) {
+        try {
+          const urls = repositoryUrls(request);
+          if (urls) await setOriginUrl(request, runGit, urls.authenticated);
+          await reconcileRestoredWorkspace(request, runGit);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new RestoredWorkspaceReconciliationError(message, { cause: error });
+        }
+      } else {
+        await prepareBranch(request, runGit);
+      }
       logToFile(
         `bootstrap branch preparation ready kiloSessionId=${request.kiloSessionId} branchName=${request.workspace.branchName}`
       );
 
       await writeSessionAuthFile(request);
+      await writeCloudAgentRules(request);
       await writeRuntimeSkills(request);
 
       progress?.(

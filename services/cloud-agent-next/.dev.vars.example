@@ -71,6 +71,10 @@ R2_ATTACHMENTS_BUCKET=""
 R2_ATTACHMENTS_READONLY_ACCESS_KEY_ID=""
 R2_ATTACHMENTS_READONLY_SECRET_ACCESS_KEY=""
 
+# Optional: production R2 credentials for Cloudflare Sandbox directory backups
+R2_ACCESS_KEY_ID=""
+R2_SECRET_ACCESS_KEY=""
+
 # Session ingest URL used by the wrapper to post session data.
 # Sandbox containers reach the host via `host.docker.internal`.
 # @url cloudflare-session-ingest
